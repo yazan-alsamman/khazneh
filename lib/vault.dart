@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -67,6 +68,20 @@ Future<List<int>> _deriveKey(List<String> input) async {
   return key.extractBytes();
 }
 
+Future<http.Response> _vaultRequest(
+  String operation,
+  Future<http.Response> Function(http.Client) send,
+) async {
+  final client = http.Client();
+  try {
+    return await send(client).timeout(const Duration(seconds: 20));
+  } on TimeoutException {
+    throw VaultError('انتهت مهلة الاتصال بالسيرفر أثناء $operation.');
+  } finally {
+    client.close();
+  }
+}
+
 class VaultSession {
   VaultSession._(this._token, this._key);
 
@@ -107,13 +122,14 @@ class VaultSession {
     String email,
     String password,
   ) async {
-    final result = await http
-        .post(
-          _endpoint('/login'),
-          headers: {'Content-Type': 'application/json'},
-          body: jsonEncode({'email': email, 'password': password}),
-        )
-        .timeout(const Duration(seconds: 20));
+    final result = await _vaultRequest(
+      'تسجيل الدخول',
+      (client) => client.post(
+        _endpoint('/login'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'email': email, 'password': password}),
+      ),
+    );
     if (result.statusCode == 429) {
       throw const VaultError('محاولات كثيرة. انتظر دقيقة ثم أعد المحاولة.');
     }
@@ -131,20 +147,21 @@ class VaultSession {
     String email,
     String password,
   ) async {
-    final result = await http
-        .post(
-          Uri.https('cognito-idp.$_region.amazonaws.com'),
-          headers: {
-            'Content-Type': 'application/x-amz-json-1.1',
-            'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth',
-          },
-          body: jsonEncode({
-            'AuthFlow': 'USER_PASSWORD_AUTH',
-            'ClientId': _clientId,
-            'AuthParameters': {'USERNAME': email, 'PASSWORD': password},
-          }),
-        )
-        .timeout(const Duration(seconds: 20));
+    final result = await _vaultRequest(
+      'تسجيل الدخول',
+      (client) => client.post(
+        Uri.https('cognito-idp.$_region.amazonaws.com'),
+        headers: {
+          'Content-Type': 'application/x-amz-json-1.1',
+          'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth',
+        },
+        body: jsonEncode({
+          'AuthFlow': 'USER_PASSWORD_AUTH',
+          'ClientId': _clientId,
+          'AuthParameters': {'USERNAME': email, 'PASSWORD': password},
+        }),
+      ),
+    );
     if (result.statusCode != 200) {
       throw const VaultError('تعذّر تسجيل الدخول. تحقق من بيانات الحساب.');
     }
@@ -186,9 +203,10 @@ class VaultSession {
   Future<({List<VaultItem> items, String? after})> _page(String? after) async {
     final url = _endpoint('/items')
         .replace(queryParameters: after == null ? null : {'after': after});
-    final response = await http
-        .get(url, headers: _headers)
-        .timeout(const Duration(seconds: 20));
+    final response = await _vaultRequest(
+      'قراءة الخزنة',
+      (client) => client.get(url, headers: _headers),
+    );
     _checkResponse(response);
     final body = jsonDecode(response.body) as Map<String, dynamic>;
     return (
@@ -268,13 +286,14 @@ class VaultSession {
   }
 
   Future<bool> _upload(VaultItem item) async {
-    final response = await http
-        .post(
-          _endpoint('/items'),
-          headers: _headers,
-          body: jsonEncode(item.toJson()),
-        )
-        .timeout(const Duration(seconds: 20));
+    final response = await _vaultRequest(
+      'الحفظ في الخزنة',
+      (client) => client.post(
+        _endpoint('/items'),
+        headers: _headers,
+        body: jsonEncode(item.toJson()),
+      ),
+    );
     if (response.statusCode == 409) return false;
     _checkResponse(response);
     return true;

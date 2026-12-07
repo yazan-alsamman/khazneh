@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
@@ -7,6 +8,23 @@ import 'package:http/testing.dart';
 import 'package:vault/vault.dart';
 
 void main() {
+  test('login timeout identifies which request timed out', () async {
+    final mock = MockClient((request) async => throw TimeoutException('test'));
+    await http.runWithClient(
+      () => expectLater(
+        VaultSession.signIn('test@example.invalid', 'synthetic', 'test phrase'),
+        throwsA(
+          isA<VaultError>().having(
+            (error) => error.message,
+            'message',
+            contains('أثناء تسجيل الدخول'),
+          ),
+        ),
+      ),
+      () => mock,
+    );
+  });
+
   test(
     'round trips a multiline secret and refuses tampering and a wrong phrase',
     () async {
