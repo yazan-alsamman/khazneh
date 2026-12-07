@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'device_binding.dart';
 import 'vault.dart';
 
 const _clipboard = MethodChannel('com.personal.vault/clipboard');
@@ -43,6 +44,11 @@ class VaultScreen extends StatefulWidget {
 
 class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
   final _auth = LocalAuthentication();
+  final _binding = DeviceBinding();
+  bool? _linked;
+  bool _relinking = false;
+  Timer? _sessionTimer;
+  Route<VaultItem>? _addRoute;
   VaultSession? _session;
   List<VaultItem> _items = [];
   bool _busy = false;
@@ -56,12 +62,14 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _loadBinding();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _hideTimer?.cancel();
+    _sessionTimer?.cancel();
     super.dispose();
   }
 
@@ -72,6 +80,7 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _backgroundChanges++;
+      _lock();
     }
     _hide();
   }
@@ -107,31 +116,134 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _signIn((String, String, String) input) => _run(() async {
+  Future<void> _loadBinding() async {
+    try {
+      final linked = await _binding.isLinked();
+      if (mounted) setState(() => _linked = linked);
+    } catch (_) {
+      _notice('تعذّر الوصول إلى تخزين الجهاز الآمن.');
+    }
+  }
+
+  bool _canOpen(int changes) =>
+      mounted &&
+      changes == _backgroundChanges &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  void _lock() {
+    _hide();
+    _sessionTimer?.cancel();
+    if (_session == null) return;
+    final route = _addRoute;
+    if (route != null && route.isActive) route.navigator?.removeRoute(route);
+    setState(() {
+      _session = null;
+      _items = [];
+    });
+  }
+
+  Future<void> _bindDevice(VaultCredentials input) => _run(() async {
+    final changes = _backgroundChanges;
     final session = await VaultSession.signIn(input.$1, input.$2, input.$3);
-    final items = await session.list();
+    if (!_canOpen(changes)) return;
+    // On iOS, creating a biometric-protected Keychain item does not itself
+    // authenticate the user. Open only through the protected read below.
+    await _binding.save(input);
     if (mounted) {
       setState(() {
-        _session = session;
-        _items = items;
+        _linked = true;
+        _relinking = false;
       });
     }
+    if (_canOpen(changes)) await _openLinkedVault(session);
   });
 
+  Future<void> _unlockVault() => _run(_openLinkedVault);
+
+  Future<void> _openLinkedVault([VaultSession? initialSession]) async {
+    final changes = _backgroundChanges;
+    VaultCredentials? input;
+    try {
+      input = await _binding.unlock();
+    } on PlatformException {
+      _notice('تعذّر الفتح بالبصمة أو Face ID. جرّب مجدداً أو أعد ربط الجهاز.');
+      return;
+    }
+    if (!_canOpen(changes)) return;
+    if (input == null) {
+      setState(() => _relinking = true);
+      return;
+    }
+    final session =
+        initialSession ??
+        await VaultSession.signIn(input.$1, input.$2, input.$3);
+    final items = await session.list();
+    if (!_canOpen(changes)) return;
+    setState(() {
+      _session = session;
+      _items = items;
+    });
+    _sessionTimer?.cancel();
+    _sessionTimer = Timer(const Duration(minutes: 14), _lock);
+  }
+
+  Widget _lockedView() {
+    if (_linked == null) {
+      return Center(
+        child: TextButton(
+          onPressed: _busy ? null : () => _run(_loadBinding),
+          child: const Text('إعادة التحقق من ربط الجهاز'),
+        ),
+      );
+    }
+    if (!_linked! || _relinking) {
+      return SignInForm(
+        busy: _busy,
+        onSubmit: _bindDevice,
+        onCancel: _linked! && !_busy
+            ? () => setState(() => _relinking = false)
+            : null,
+      );
+    }
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FilledButton.icon(
+            onPressed: _busy ? null : _unlockVault,
+            icon: const Icon(Icons.fingerprint),
+            label: const Text('فتح الخزنة بالبصمة أو Face ID'),
+          ),
+          TextButton(
+            onPressed: _busy ? null : () => setState(() => _relinking = true),
+            child: const Text('إعادة ربط الجهاز'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _refresh() => _run(() async {
-    final items = await _session!.list();
-    if (mounted) setState(() => _items = items);
+    final session = _session!;
+    final items = await session.list();
+    if (mounted && identical(_session, session)) {
+      setState(() => _items = items);
+    }
   });
 
   Future<void> _add() async {
     _hide();
     final session = _session!;
-    final item = await showDialog<VaultItem>(
+    final navigator = Navigator.of(context);
+    final route = DialogRoute<VaultItem>(
       context: context,
       barrierDismissible: false,
       builder: (_) => AddItemDialog(session: session),
     );
-    if (item != null && mounted) {
+    _addRoute = route;
+    final item = await navigator.push(route);
+    if (_addRoute == route) _addRoute = null;
+    if (item != null && mounted && identical(_session, session)) {
       setState(() {
         _items = [
           ..._items,
@@ -203,15 +315,7 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
             ),
             IconButton(
               tooltip: 'قفل الخزنة',
-              onPressed: _busy || _authenticating
-                  ? null
-                  : () {
-                      _hide();
-                      setState(() {
-                        _session = null;
-                        _items = [];
-                      });
-                    },
+              onPressed: _busy || _authenticating ? null : _lock,
               icon: const Icon(Icons.lock_outline),
             ),
           ],
@@ -231,7 +335,7 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
             )
           : null,
       body: !signedIn
-          ? SignInForm(busy: _busy, onSubmit: _signIn)
+          ? _lockedView()
           : _items.isEmpty
           ? const Center(child: Text('خزنتك فارغة. أضف أول سر.'))
           : ListView.builder(
@@ -307,10 +411,16 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
 }
 
 class SignInForm extends StatefulWidget {
-  const SignInForm({super.key, required this.busy, required this.onSubmit});
+  const SignInForm({
+    super.key,
+    required this.busy,
+    required this.onSubmit,
+    this.onCancel,
+  });
 
   final bool busy;
-  final Future<void> Function((String, String, String)) onSubmit;
+  final Future<void> Function(VaultCredentials) onSubmit;
+  final VoidCallback? onCancel;
 
   @override
   State<SignInForm> createState() => _SignInFormState();
@@ -384,8 +494,13 @@ class _SignInFormState extends State<SignInForm> {
                         _phrase.clear();
                         widget.onSubmit(input);
                       },
-                child: const Text('فتح الخزنة'),
+                child: const Text('ربط هذا الجهاز'),
               ),
+              if (widget.onCancel != null)
+                TextButton(
+                  onPressed: widget.onCancel,
+                  child: const Text('رجوع'),
+                ),
             ],
           ),
         ),

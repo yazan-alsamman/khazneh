@@ -5,6 +5,11 @@ import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+const vaultApi = String.fromEnvironment(
+  'VAULT_API',
+  defaultValue: 'https://vault.yazanalsamman.com',
+);
+
 const verifierId = '00000000000000000000000000000000';
 const verifierValue = 'vault-key-check-v1';
 const itemTypes = {
@@ -65,7 +70,7 @@ Future<List<int>> _deriveKey(List<String> input) async {
 class VaultSession {
   VaultSession._(this._token, this._key);
 
-  static const _api = String.fromEnvironment('VAULT_API');
+  static const _api = vaultApi;
   static Uri _endpoint(String path) => Uri.parse(_api).replace(path: path);
   static const _region = String.fromEnvironment('VAULT_REGION');
   static const _clientId = String.fromEnvironment('VAULT_CLIENT_ID');
