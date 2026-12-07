@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -109,8 +112,28 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
       await action();
     } on VaultError catch (error) {
       _notice(error.message);
-    } catch (_) {
-      _notice('تعذّر إكمال العملية. تحقق من الاتصال وجرّب مرة ثانية.');
+    } on TimeoutException {
+      _notice('انتهت مهلة الاتصال بالسيرفر. جرّب مرة ثانية.');
+    } on HandshakeException {
+      _notice('تعذّر التحقق من شهادة HTTPS. تحقّق من تاريخ ووقت الجهاز.');
+    } on http.ClientException catch (error) {
+      final certificateError = error.message.contains(
+        'CERTIFICATE_VERIFY_FAILED',
+      );
+      _notice(
+        certificateError
+            ? 'تعذّر التحقق من شهادة HTTPS. تحقّق من تاريخ ووقت الجهاز.'
+            : 'تعذّر الوصول إلى سيرفر الخزنة. تحقّق من الإنترنت.',
+      );
+    } on IOException {
+      _notice('تعذّر الوصول إلى سيرفر الخزنة. تحقّق من الإنترنت.');
+    } on FormatException {
+      _notice('وصل رد غير متوقّع من سيرفر الخزنة.');
+    } catch (error) {
+      if (kDebugMode) {
+        debugPrint('Khaznati vault operation: ${error.runtimeType}');
+      }
+      _notice('تعذّر إكمال العملية داخل التطبيق. جرّب مجدداً.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -144,11 +167,47 @@ class _VaultScreenState extends State<VaultScreen> with WidgetsBindingObserver {
 
   Future<void> _bindDevice(VaultCredentials input) => _run(() async {
     final changes = _backgroundChanges;
+    final List<BiometricType> available;
+    try {
+      available = await _auth.getAvailableBiometrics();
+    } on LocalAuthException {
+      _notice('تعذّر التحقق من البصمة أو Face ID في إعدادات الجهاز.');
+      return;
+    }
+    if (available.isEmpty ||
+        (Platform.isAndroid && !available.contains(BiometricType.strong))) {
+      _notice(
+        Platform.isAndroid
+            ? 'أضف بصمة إصبع من إعدادات الأمان على جهازك، ثم جرّب الربط مجدداً.'
+            : 'فعّل Face ID أو Touch ID من إعدادات الجهاز ثم جرّب الربط مجدداً.',
+      );
+      return;
+    }
+    if (!_canOpen(changes)) return;
     final session = await VaultSession.signIn(input.$1, input.$2, input.$3);
     if (!_canOpen(changes)) return;
     // On iOS, creating a biometric-protected Keychain item does not itself
     // authenticate the user. Open only through the protected read below.
-    await _binding.save(input);
+    try {
+      await _binding.save(input);
+    } on PlatformException catch (error) {
+      final reason = error.message ?? '';
+      final biometricCode = RegExp(r'Biometric authentication error \[(\d+)\]')
+          .firstMatch(reason)
+          ?.group(1);
+      if (kDebugMode) {
+        debugPrint(
+          'Khaznati binding storage: ${biometricCode ?? error.runtimeType}',
+        );
+      }
+      _notice(switch (biometricCode) {
+        '5' || '10' || '13' => 'تم إلغاء المصادقة بالبصمة. جرّب الربط مجدداً.',
+        '7' ||
+        '9' => 'البصمة مقفلة مؤقتاً. افتح الهاتف برمز القفل ثم أعد المحاولة.',
+        _ => 'تعذّر حفظ الربط في تخزين الجهاز المحمي بالبصمة. تحقّق من إعدادات أمان الجهاز وأعد المحاولة.',
+      });
+      return;
+    }
     if (mounted) {
       setState(() {
         _linked = true;
