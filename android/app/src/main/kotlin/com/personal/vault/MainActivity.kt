@@ -8,6 +8,7 @@ import android.view.WindowManager
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMethodCodec
 
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -44,6 +45,7 @@ class MainActivity : FlutterFragmentActivity() {
         MethodChannel(
             messenger,
             "com.personal.vault/https",
+            StandardMethodCodec.INSTANCE,
             messenger.makeBackgroundTaskQueue()
         ).setMethodCallHandler { call, result ->
             if (call.method != "send") {
