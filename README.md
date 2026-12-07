@@ -35,13 +35,24 @@ docker compose -p khaznati -f compose.yaml -f compose.public-https.yaml logs --t
 curl -sS -o /dev/null -w '%{http_code}\n' https://187.127.76.76/items
 ```
 
+## النشر خلف nginx الموجود على السيرفر
+
+على `187.127.76.76`، استخدم `vault.yazanalsamman.com` مع nginx الموجود. أضف سجل DNS من نوع A يشير إلى عنوان السيرفر. انشر سجل AAAA فقط إذا كان nginx سيخدم الموقع الجديد عبر IPv6 أيضاً. تأكد أن الدومين الفرعي والمنفذ المحلي `18080` متاحان قبل النشر.
+
+```bash
+docker compose -p khaznati -f compose.yaml -f compose.nginx.yaml config --quiet
+docker compose -p khaznati -f compose.yaml -f compose.nginx.yaml up -d --build api
+```
+
+جهّز موقع HTTP مؤقتاً لهذا الدومين فقط يخدم مسار `/.well-known/acme-challenge/` من `/var/www/khaznati-acme` ويعيد 404 لباقي الطلبات. بعد فحص إعداد nginx وإعادة تحميله، أصدر الشهادة باستخدام `certbot certonly --webroot -w /var/www/khaznati-acme -d vault.yazanalsamman.com`. فعّل بعدها `deploy/nginx-vault.conf` ضمن إعدادات المواقع التي يقرأها nginx، وافحصه بـ `nginx -t` قبل إعادة التحميل. تحقّق من إعداد تجديد الشهادة وإعادة تحميل nginx بعدها. يجب أن يعيد `https://vault.yazanalsamman.com/items` حالة HTTP 401 من دون جلسة.
+
 ## تشغيل Flutter
 
 استخدم Flutter 3.50.2 أو إصداراً متوافقاً. على Android يلزم JDK وAndroid SDK. على iPhone يلزم Mac عليه Xcode وإعداد توقيع لتطبيق Runner وجهاز مفعّل عليه Face ID.
 
 ```bash
 flutter pub get
-flutter run --dart-define=VAULT_API=https://187.127.76.76
+flutter run --dart-define=VAULT_API=https://vault.yazanalsamman.com
 ```
 
 سجّل الدخول بالحساب الذي أنشأته على الـVPS. في أول استخدام اختر عبارة تشفير طويلة ومستقلة عن كلمة مرور الحساب. استخدم نفس العبارة على كل أجهزتك. فقدانها يعني فقدان القدرة على فك التشفير. جلسة طلبات السيرفر صالحة لمدة 15 دقيقة. بعدها اقفل الخزنة وافتحها من جديد لتستأنف الحفظ والتحديث.
