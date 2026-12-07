@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
+import 'package:cronet_http/cronet_http.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -68,14 +70,40 @@ Future<List<int>> _deriveKey(List<String> input) async {
   return key.extractBytes();
 }
 
+// Reuse Android's native engine across requests so it can pool connections.
+final _androidEngine = CronetEngine.build(enableQuic: false);
+
 Future<http.Response> _vaultRequest(
   String operation,
-  Future<http.Response> Function(http.Client) send,
-) async {
-  final client = http.Client();
+  String method,
+  Uri url, {
+  required Map<String, String> headers,
+  String? body,
+}) async {
+  final client = Platform.isAndroid
+      ? CronetClient.fromCronetEngine(_androidEngine)
+      : http.Client();
+  final abort = Completer<void>();
+  final request = http.AbortableRequest(method, url, abortTrigger: abort.future)
+    ..followRedirects = false
+    ..headers.addAll(headers);
+  if (body != null) request.body = body;
+
+  // Include only the destination and status in debug logs.
+  final destination = '${url.origin}${url.path}';
+  if (kDebugMode) debugPrint('Khaznati → $method $destination');
   try {
-    return await send(client).timeout(const Duration(seconds: 20));
+    final response = await client
+        .send(request)
+        .then(http.Response.fromStream)
+        .timeout(const Duration(seconds: 20));
+    if (kDebugMode) {
+      debugPrint('Khaznati ← $method $destination HTTP ${response.statusCode}');
+    }
+    return response;
   } on TimeoutException {
+    abort.complete();
+    if (kDebugMode) debugPrint('Khaznati timeout: $method $destination');
     throw VaultError('انتهت مهلة الاتصال بالسيرفر أثناء $operation.');
   } finally {
     client.close();
@@ -124,11 +152,10 @@ class VaultSession {
   ) async {
     final result = await _vaultRequest(
       'تسجيل الدخول',
-      (client) => client.post(
-        _endpoint('/login'),
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'email': email, 'password': password}),
-      ),
+      'POST',
+      _endpoint('/login'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({'email': email, 'password': password}),
     );
     if (result.statusCode == 429) {
       throw const VaultError('محاولات كثيرة. انتظر دقيقة ثم أعد المحاولة.');
@@ -149,18 +176,17 @@ class VaultSession {
   ) async {
     final result = await _vaultRequest(
       'تسجيل الدخول',
-      (client) => client.post(
-        Uri.https('cognito-idp.$_region.amazonaws.com'),
-        headers: {
-          'Content-Type': 'application/x-amz-json-1.1',
-          'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth',
-        },
-        body: jsonEncode({
-          'AuthFlow': 'USER_PASSWORD_AUTH',
-          'ClientId': _clientId,
-          'AuthParameters': {'USERNAME': email, 'PASSWORD': password},
-        }),
-      ),
+      'POST',
+      Uri.https('cognito-idp.$_region.amazonaws.com'),
+      headers: {
+        'Content-Type': 'application/x-amz-json-1.1',
+        'X-Amz-Target': 'AWSCognitoIdentityProviderService.InitiateAuth',
+      },
+      body: jsonEncode({
+        'AuthFlow': 'USER_PASSWORD_AUTH',
+        'ClientId': _clientId,
+        'AuthParameters': {'USERNAME': email, 'PASSWORD': password},
+      }),
     );
     if (result.statusCode != 200) {
       throw const VaultError('تعذّر تسجيل الدخول. تحقق من بيانات الحساب.');
@@ -205,7 +231,9 @@ class VaultSession {
         .replace(queryParameters: after == null ? null : {'after': after});
     final response = await _vaultRequest(
       'قراءة الخزنة',
-      (client) => client.get(url, headers: _headers),
+      'GET',
+      url,
+      headers: _headers,
     );
     _checkResponse(response);
     final body = jsonDecode(response.body) as Map<String, dynamic>;
@@ -288,11 +316,10 @@ class VaultSession {
   Future<bool> _upload(VaultItem item) async {
     final response = await _vaultRequest(
       'الحفظ في الخزنة',
-      (client) => client.post(
-        _endpoint('/items'),
-        headers: _headers,
-        body: jsonEncode(item.toJson()),
-      ),
+      'POST',
+      _endpoint('/items'),
+      headers: _headers,
+      body: jsonEncode(item.toJson()),
     );
     if (response.statusCode == 409) return false;
     _checkResponse(response);
