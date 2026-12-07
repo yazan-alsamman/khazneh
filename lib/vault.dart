@@ -3,9 +3,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:cronet_http/cronet_http.dart';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
 const vaultApi = String.fromEnvironment(
@@ -70,8 +70,47 @@ Future<List<int>> _deriveKey(List<String> input) async {
   return key.extractBytes();
 }
 
-// Reuse Android's native engine across requests so it can pool connections.
-final _androidEngine = CronetEngine.build(enableQuic: false);
+const _androidHttps = MethodChannel('com.personal.vault/https');
+
+Future<http.Response> _sendAndroid(
+  http.Request request, {
+  required bool hasBody,
+}) async {
+  try {
+    final response = await _androidHttps.invokeMapMethod<String, Object>(
+      'send',
+      {
+        'method': request.method,
+        'url': request.url.toString(),
+        'headers': request.headers,
+        if (hasBody) 'body': request.bodyBytes,
+      },
+    );
+    final status = response?['status'];
+    final body = response?['body'];
+    if (status is! int || body is! Uint8List) {
+      throw const FormatException('Invalid native HTTP response');
+    }
+    return http.Response.bytes(
+      body,
+      status,
+      headers: {'content-type': 'application/json; charset=utf-8'},
+    );
+  } on PlatformException catch (error) {
+    switch (error.code) {
+      case 'timeout':
+        throw TimeoutException('Android HTTPS timeout');
+      case 'tls':
+        throw const HandshakeException('Android TLS verification failed');
+      case 'dns':
+        throw const VaultError('تعذّر العثور على عنوان سيرفر الخزنة عبر DNS.');
+      case 'network':
+        throw http.ClientException('Android HTTPS connection failed');
+      default:
+        rethrow;
+    }
+  }
+}
 
 Future<http.Response> _vaultRequest(
   String operation,
@@ -80,9 +119,7 @@ Future<http.Response> _vaultRequest(
   required Map<String, String> headers,
   String? body,
 }) async {
-  final client = Platform.isAndroid
-      ? CronetClient.fromCronetEngine(_androidEngine)
-      : http.Client();
+  final client = Platform.isAndroid ? null : http.Client();
   final abort = Completer<void>();
   final request = http.AbortableRequest(method, url, abortTrigger: abort.future)
     ..followRedirects = false
@@ -93,10 +130,10 @@ Future<http.Response> _vaultRequest(
   final destination = '${url.origin}${url.path}';
   if (kDebugMode) debugPrint('Khaznati → $method $destination');
   try {
-    final response = await client
-        .send(request)
-        .then(http.Response.fromStream)
-        .timeout(const Duration(seconds: 20));
+    final pending = client == null
+        ? _sendAndroid(request, hasBody: body != null)
+        : client.send(request).then(http.Response.fromStream);
+    final response = await pending.timeout(const Duration(seconds: 25));
     if (kDebugMode) {
       debugPrint('Khaznati ← $method $destination HTTP ${response.statusCode}');
     }
@@ -106,7 +143,7 @@ Future<http.Response> _vaultRequest(
     if (kDebugMode) debugPrint('Khaznati timeout: $method $destination');
     throw VaultError('انتهت مهلة الاتصال بالسيرفر أثناء $operation.');
   } finally {
-    client.close();
+    client?.close();
   }
 }
 
